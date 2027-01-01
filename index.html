@@ -21,6 +21,9 @@ button,label{background:#36435e;color:#fff;border:0;border-radius:8px;padding:10
 input[type=file]{display:none}
 input[type=range]{width:90px;vertical-align:middle}
 #msg{position:fixed;left:10px;top:calc(10px + env(safe-area-inset-top));max-width:55vw;background:#151b28cc;padding:8px 10px;border-radius:8px}
+#map{position:fixed;left:10px;bottom:130px;max-height:55vh;overflow:auto;background:#151b28ee;padding:10px;border-radius:10px;display:none}
+#map label{display:flex;justify-content:space-between;gap:8px;padding:4px 8px;margin:3px 0}
+#map select{max-width:160px}
 </style>
 <script type="importmap">
 {"imports":{
@@ -34,7 +37,10 @@ input[type=range]{width:90px;vertical-align:middle}
 <canvas id="gl"></canvas>
 <div id="cam" class="mirror"><video playsinline muted autoplay></video><canvas></canvas></div>
 <div id="msg">Tap Start camera, then load a rigged model.</div>
+<div id="map"></div>
 <div id="bar">
+  <button id="bonesBtn">Bones</button>
+  <button id="mouthDir">Flip mouth</button>
   <button id="start">Start camera</button>
   <label>Load model<input id="model" type="file"></label>
   <label>Background<input id="back" type="file" accept="image/*,video/*"></label>
@@ -49,7 +55,7 @@ input[type=range]{width:90px;vertical-align:middle}
 import * as THREE from 'three';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {FBXLoader} from 'three/addons/loaders/FBXLoader.js';
-import {PoseLandmarker, FilesetResolver} from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
+import {PoseLandmarker, FaceLandmarker, FilesetResolver} from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
 
 const $ = s => document.querySelector(s);
 const say = t => $('#msg').textContent = t;
@@ -80,7 +86,7 @@ let bones = {}, rest = new Map(), floorY = 0;
 const NAMES = {
   upperarm:'arm', uparm:'arm', arm:'arm', lowerarm:'fore', forearm:'fore', hand:'hand',
   upleg:'thigh', upperleg:'thigh', thigh:'thigh', leg:'shin', lowerleg:'shin', shin:'shin', calf:'shin', foot:'foot',
-  hips:'hips', pelvis:'hips', spine:'spine', spine1:'spine', spine01:'spine', head:'head'
+  hips:'hips', pelvis:'hips', spine:'spine', spine1:'spine', spine01:'spine', head:'head', armupper:'arm', armlower:'fore', jaw:'jaw', mouth:'jaw', lowerjaw:'jaw', mouthbottom:'jaw', lowerlip:'jaw', eye:'eye'
 };
 function classify(raw){
   let n = raw.toLowerCase().replace(/[^a-z0-9]/g,'').replace(/^(mixamorig\d*|jbip|def|bip0*1)/,'');
@@ -103,7 +109,7 @@ $('#model').onchange = async e => {
       ? await new FBXLoader().loadAsync(url)
       : (await new GLTFLoader().loadAsync(url)).scene;
     holder.clear(); holder.position.set(0,0,0); holder.scale.setScalar(1);
-    bones = {}; rest.clear();
+    bones = {}; rest.clear(); morphs = []; eyeScale.clear(); all = [];
     obj.updateMatrixWorld(true);
     let box = new THREE.Box3().setFromObject(obj, true);
     obj.scale.multiplyScalar(1.7 / (box.max.y - box.min.y));
@@ -114,15 +120,18 @@ $('#model').onchange = async e => {
     holder.add(obj);
     obj.traverse(o => {
       if (o.isSkinnedMesh) o.frustumCulled = false;
+      if (o.morphTargetDictionary) morphs.push(o);
       if (!o.isBone) return;
+      all.push(o);
       rest.set(o, o.quaternion.clone());
       const key = classify(o.name);
       if (key && !bones[key]) bones[key] = o;
     });
     holder.updateMatrixWorld(true);
     floorY = lowestFoot() ?? 0;
-    const need = ['armL','armR','foreL','foreR','thighL','thighR'].filter(k => !bones[k]);
-    say(need.length ? 'Model loaded, but these bones were not found: ' + need.join(', ') : 'Model ready. Step back so your whole body shows.');
+    buildMap();
+    const need = ['armL','armR','jaw','eyeL','eyeR'].filter(k => !bones[k]);
+    say(!all.length ? 'This file has no bones. Export it with its armature.' : need.length ? 'Tap Bones and pick: ' + need.join(', ') : 'Model ready. Step back so your whole body shows.');
   } catch (err) { say('Could not load that model. Use a .glb, .vrm or .fbx file. ' + err.message); }
   URL.revokeObjectURL(url); e.target.value = '';
 };
@@ -131,6 +140,67 @@ const wp = o => o.getWorldPosition(new THREE.Vector3());
 function lowestFoot(){
   const f = [bones.footL, bones.footR].filter(Boolean);
   return f.length ? Math.min(...f.map(b => wp(b).y)) : null;
+}
+
+// ---------- bone picker ----------
+let all = [], morphs = [], face = null, mouthSign = 1;
+const eyeScale = new Map();
+const SLOTS = {head:'Head', jaw:'Mouth / jaw', eyeL:'Left eye', eyeR:'Right eye', armL:'Left upper arm', foreL:'Left forearm', handL:'Left hand', armR:'Right upper arm', foreR:'Right forearm', handR:'Right hand'};
+function buildMap(){
+  $('#map').replaceChildren(...Object.entries(SLOTS).map(([key, text]) => {
+    const row = document.createElement('label'), sel = document.createElement('select');
+    sel.add(new Option('none', ''));
+    all.forEach((b, i) => sel.add(new Option(b.name, i)));
+    if (bones[key]) sel.value = all.indexOf(bones[key]);
+    sel.onchange = () => {
+      const old = bones[key];
+      if (old) { old.quaternion.copy(rest.get(old)); if (eyeScale.has(old)) old.scale.copy(eyeScale.get(old)); }
+      bones[key] = sel.value === '' ? undefined : all[sel.value];
+    };
+    row.append(text, sel);
+    return row;
+  }));
+}
+$('#bonesBtn').onclick = () => $('#map').style.display = $('#map').style.display === 'block' ? 'none' : 'block';
+$('#mouthDir').onclick = () => mouthSign *= -1;
+
+// ---------- face ----------
+function moveFace(){
+  if (!face) return;
+  const v = name => face[name] || 0;
+  const side = mirror ? {L:'Right', R:'Left'} : {L:'Left', R:'Right'};
+  const turn = (bone, axis, angle) => {
+    const q = new THREE.Quaternion().setFromAxisAngle(axis.applyQuaternion(holder.quaternion), angle);
+    setWorldQuat(bone, q.multiply(bone.getWorldQuaternion(new THREE.Quaternion())));
+  };
+  if (bones.jaw) {
+    bones.jaw.quaternion.copy(rest.get(bones.jaw));
+    turn(bones.jaw, new THREE.Vector3(1,0,0), v('jawOpen') * 0.7 * mouthSign);
+  }
+  for (const s of ['L','R']) {
+    const eye = bones['eye'+s]; if (!eye) continue;
+    const S = side[s];
+    // positive yaw looks toward the model's left
+    const yaw = S === 'Left' ? v('eyeLookOutLeft') - v('eyeLookInLeft') : v('eyeLookInRight') - v('eyeLookOutRight');
+    const pitch = v('eyeLookDown'+S) - v('eyeLookUp'+S);
+    eye.quaternion.copy(rest.get(eye));
+    turn(eye, new THREE.Vector3(0,1,0), yaw * (mirror ? -0.5 : 0.5));
+    turn(eye, new THREE.Vector3(1,0,0), pitch * 0.4);
+    // blink: squash the eye along whichever of its axes points up
+    if (!eyeScale.has(eye)) eyeScale.set(eye, eye.scale.clone());
+    eye.scale.copy(eyeScale.get(eye));
+    const up = new THREE.Vector3(0,1,0).applyQuaternion(eye.getWorldQuaternion(new THREE.Quaternion()).invert());
+    const a = [up.x, up.y, up.z].map(Math.abs), i = a.indexOf(Math.max(...a));
+    eye.scale.setComponent(i, eye.scale.getComponent(i) * (1 - 0.9 * Math.min(1, v('eyeBlink'+S) * 1.4)));
+  }
+  for (const m of morphs) for (const [name, i] of Object.entries(m.morphTargetDictionary)) {
+    const n = name.toLowerCase().replace(/[^a-z]/g,'');
+    if (/jawopen|mouthopen|^aa$/.test(n)) m.morphTargetInfluences[i] = v('jawOpen');
+    else if (/blink/.test(n)) {
+      const l = v('eyeBlink'+side.L), r = v('eyeBlink'+side.R);
+      m.morphTargetInfluences[i] = /left|blinkl$/.test(n) ? l : /right|blinkr$/.test(n) ? r : (l+r)/2;
+    }
+  }
 }
 
 // ---------- retargeting ----------
@@ -149,8 +219,9 @@ function setWorldQuat(bone, q){
   bone.quaternion.copy(parent.invert().multiply(q));
 }
 function aim(bone, child, dir){
-  if (!bone || !child) return;
-  const cur = wp(child).sub(wp(bone)).normalize();
+  if (!bone) return;
+  const end = child ? wp(child) : bone.localToWorld(new THREE.Vector3(0,1,0));
+  const cur = end.sub(wp(bone)).normalize();
   const delta = new THREE.Quaternion().setFromUnitVectors(cur, dir.clone().normalize());
   setWorldQuat(bone, delta.multiply(bone.getWorldQuaternion(new THREE.Quaternion())));
 }
@@ -184,12 +255,13 @@ function pose(lm, screen){
   for (const [s, sh, el, wr, idx, hip, kn, an, toe] of [
     ['L',11,13,15,19,23,25,27,31], ['R',12,14,16,20,24,26,28,32]]) {
     const limb = (b, c, a, z) => seen(a,z) && aim(b, c, P(z).sub(P(a)));
-    limb(bones['arm'+s], bones['fore'+s], sh, el);
-    limb(bones['fore'+s], bones['hand'+s], el, wr);
-    limb(bones['hand'+s], bones['hand'+s]?.children.find(c => /middle|index/i.test(c.name)), wr, idx);
+    limb(bones['arm'+s], bones['fore'+s] ?? bones['arm'+s]?.children[0], sh, bones['fore'+s] ? el : wr);
+    limb(bones['fore'+s], bones['hand'+s] ?? bones['fore'+s]?.children[0], el, wr);
+    const finger = bones['hand'+s]?.children.find(c => /middle|index/i.test(c.name));
+    if (finger) limb(bones['hand'+s], finger, wr, idx);
     limb(bones['thigh'+s], bones['shin'+s], hip, kn);
-    limb(bones['shin'+s], bones['foot'+s], kn, an);
-    limb(bones['foot'+s], bones['foot'+s]?.children[0], an, toe);
+    if (bones['foot'+s]) limb(bones['shin'+s], bones['foot'+s], kn, an);
+    if (bones['foot'+s]?.children[0]) limb(bones['foot'+s], bones['foot'+s].children[0], an, toe);
   }
 
   rest.forEach((q, b) => b.quaternion.copy(prev.get(b).slerp(b.quaternion, 0.5)));
@@ -217,12 +289,12 @@ function draw(points){
 }
 
 // ---------- camera + loop ----------
-let tracker, facing = 'user', last = -1;
+let tracker, faceTracker, facing = 'user', last = -1;
 async function startCamera(){
   try {
     say('Starting camera...');
     video.srcObject?.getTracks().forEach(t => t.stop());
-    video.srcObject = await navigator.mediaDevices.getUserMedia({video:{facingMode:facing, width:640, height:480}, audio:false});
+    video.srcObject = await navigator.mediaDevices.getUserMedia({video:{facingMode:facing, width:1280, height:720}, audio:false});
     await video.play();
     if (!tracker) {
       say('Loading body tracker...');
@@ -230,6 +302,10 @@ async function startCamera(){
       tracker = await PoseLandmarker.createFromOptions(files, {
         baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task', delegate:'GPU'},
         runningMode:'VIDEO', numPoses:1
+      });
+      faceTracker = await FaceLandmarker.createFromOptions(files, {
+        baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', delegate:'GPU'},
+        runningMode:'VIDEO', numFaces:1, outputFaceBlendshapes:true
       });
     }
     say(rest.size ? 'Tracking.' : 'Tracking. Now load a rigged model.');
@@ -244,6 +320,9 @@ renderer.setAnimationLoop(() => {
       // world landmarks carry the 3D positions; screen ones carry visibility
       pose(r.worldLandmarks[0], r.landmarks[0]);
     }
+    const shapes = faceTracker?.detectForVideo(video, performance.now()).faceBlendshapes?.[0];
+    face = shapes ? Object.fromEntries(shapes.categories.map(c => [c.categoryName, c.score])) : null;
+    if (rest.size) moveFace();
   }
   renderer.render(scene, camera);
 });
